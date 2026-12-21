@@ -27,8 +27,35 @@ import polars as pl
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "profile"
 USERNAME = os.environ.get("GITHUB_USER", "Harry2687")
-LOCAL_TZ = ZoneInfo(os.environ.get("PROFILE_TZ", "Australia/Sydney"))
+LOCAL_TZ = ZoneInfo(os.environ.get("PROFILE_TZ", "Australia/Perth"))
 SHOW_PRIVATE_NAMES = os.environ.get("SHOW_PRIVATE_NAMES", "0") == "1"
+
+
+def parse_tz_schedule(raw: str) -> list[tuple[dt.date, ZoneInfo]]:
+    rules = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        date_str, tz_name = item.split(":", 1)
+        rules.append(
+            (dt.date.fromisoformat(date_str.strip()), ZoneInfo(tz_name.strip()))
+        )
+    return sorted(rules, key=lambda r: r[0])
+
+
+TZ_SCHEDULE = parse_tz_schedule(
+    os.environ.get("PROFILE_TZ_SCHEDULE", "2026-10-17:Australia/Sydney")
+)
+
+
+def to_local_time(ts: dt.datetime) -> dt.datetime:
+    tz = LOCAL_TZ
+    for start_date, rule_tz in TZ_SCHEDULE:
+        if ts.astimezone(rule_tz).date() >= start_date:
+            tz = rule_tz
+    return ts.astimezone(tz)
+
 
 EXCLUDE_LANGS = {
     "HTML",
@@ -462,7 +489,20 @@ def fetch_data(public_token: str, private_token: str | None = None) -> dict:
         .sort("commits", descending=True)
     )
 
-    local_ts = [ts.astimezone(LOCAL_TZ) for ts in all_timestamps]
+    used_tzs: list[str] = []
+    local_ts: list[dt.datetime] = []
+    for ts in sorted(all_timestamps):
+        loc = to_local_time(ts)
+        local_ts.append(loc)
+        key = loc.tzinfo.key if isinstance(loc.tzinfo, ZoneInfo) else str(loc.tzinfo)
+        if key not in used_tzs:
+            used_tzs.append(key)
+    if len(used_tzs) == 1:
+        tz_label = used_tzs[0]
+    elif len(used_tzs) > 1:
+        tz_label = " / ".join(z.split("/")[-1].replace("_", " ") for z in used_tzs)
+    else:
+        tz_label = LOCAL_TZ.key
     hr_grid = pl.DataFrame(
         [{"weekday": d, "hour": h} for d in range(7) for h in range(24)]
     )
@@ -496,6 +536,7 @@ def fetch_data(public_token: str, private_token: str | None = None) -> dict:
         "since": since_iso[:10],
         "until": until_iso[:10],
         "scope_label": "public + private" if private_commits > 0 else "public repos",
+        "tz_label": tz_label,
     }
     return {
         "monthly": monthly,
@@ -843,7 +884,7 @@ def render_coding_rhythm(data: dict, theme_name: str) -> str:
 
     body = f"""
   <text x="30" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="600" fill="{t["text"]}">Commit Rhythm</text>
-  <text x="30" y="51" font-family="{FONT_SANS}" font-size="12" fill="{t["muted"]}">{meta["timestamped_commits"]} commits across weekday x hour ({LOCAL_TZ.key})</text>
+  <text x="30" y="51" font-family="{FONT_SANS}" font-size="12" fill="{t["muted"]}">{meta["timestamped_commits"]} commits across weekday x hour (local time)</text>
   <text x="790" y="34" text-anchor="end" font-family="{FONT_MONO}" font-size="11" fill="{t["accent"]}">peak: {days[peak_day]} / {peak_hr:02d}:00</text>
 
   {"".join(top_bars)}
@@ -852,7 +893,7 @@ def render_coding_rhythm(data: dict, theme_name: str) -> str:
   {"".join(cells)}
   {"".join(hour_labels)}
   {"".join(leg)}
-  <text x="790" y="{leg_y + 9}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">{meta["scope_label"]} · {LOCAL_TZ.key}</text>
+  <text x="790" y="{leg_y + 9}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">{meta["scope_label"]} · {meta["tz_label"]}</text>
 """
     return svg_wrap(w, h, "Commit Rhythm Heatmap", body, t)
 

@@ -23,7 +23,8 @@ jobs:
           GITHUB_USER: ${{ github.repository_owner }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PRIVATE_GITHUB_TOKEN: ${{ secrets.PROFILE_PAT }}
-          PROFILE_TZ: Australia/Sydney
+          PROFILE_TZ: Australia/Perth
+          PROFILE_TZ_SCHEDULE: 2026-10-17:Australia/Sydney
 
       - name: Commit cards
         run: |
