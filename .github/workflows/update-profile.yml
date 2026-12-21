@@ -21,7 +21,8 @@ jobs:
         run: uv run scripts/generate_profile.py
         env:
           GITHUB_USER: ${{ github.repository_owner }}
-          GITHUB_TOKEN: ${{ secrets.PROFILE_PAT || secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRIVATE_GITHUB_TOKEN: ${{ secrets.PROFILE_PAT }}
           PROFILE_TZ: Australia/Sydney
 
       - name: Commit cards

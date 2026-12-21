@@ -269,7 +269,8 @@ def fetch_private_repos(
     return active_priv, counts_by_repo
 
 
-def fetch_data(token: str) -> dict:
+def fetch_data(public_token: str, private_token: str | None = None) -> dict:
+    private_token = private_token or public_token
     windows = month_windows()
     month_labels = [w[0] for w in windows]
     since_iso, until_iso = windows[0][1], windows[-1][2]
@@ -311,13 +312,15 @@ def fetch_data(token: str) -> dict:
 }}"""
 
     with httpx.Client() as client:
-        user_data = graphql(client, token, pub_query)["user"]
+        user_data = graphql(client, public_token, pub_query)["user"]
         user_id = user_data["id"]
         total_prs = int(
             user_data["contributionsCollection"]["totalPullRequestContributions"]
         )
 
-        active_priv, priv_monthly = fetch_private_repos(client, token, user_id, windows)
+        active_priv, priv_monthly = fetch_private_repos(
+            client, private_token, user_id, windows
+        )
 
         lang_rows: list[dict] = []
         repo_totals: dict[str, dict] = {}
@@ -408,10 +411,11 @@ def fetch_data(token: str) -> dict:
         for full_name, info in repo_totals.items():
             if info["commits"] <= 0:
                 continue
+            repo_token = private_token if info["is_private"] else public_token
             try:
                 all_timestamps.extend(
                     fetch_commit_timestamps(
-                        client, token, full_name, user_id, since_iso
+                        client, repo_token, full_name, user_id, since_iso
                     )
                 )
             except (httpx.HTTPError, RuntimeError, KeyError, TypeError) as exc:
@@ -855,8 +859,9 @@ def render_coding_rhythm(data: dict, theme_name: str) -> str:
 
 def main() -> None:
     OUT_DIR.mkdir(exist_ok=True)
-    token = get_token()
-    data = fetch_data(token)
+    public_token = get_token()
+    private_token = os.environ.get("PRIVATE_GITHUB_TOKEN") or public_token
+    data = fetch_data(public_token, private_token)
     print("Generated profile cards:", data["meta"])
 
     cards = {
