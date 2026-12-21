@@ -94,10 +94,10 @@ THEMES = {
             "Python": "#3572A5",
             "Go": "#00ADD8",
             "TypeScript": "#3178c6",
-            "Rust": "#c87a4a",
-            "C": "#6e7781",
+            "Rust": "#dea584",
+            "C": "#555555",
             "R": "#198CE7",
-            "JavaScript": "#c5a600",
+            "JavaScript": "#f1e05a",
             "Other": "#8c959f",
         },
     },
@@ -113,12 +113,12 @@ THEMES = {
         "bar_muted": "#30363d",
         "heat": ["#161b22", "#0c2d6b", "#1158c7", "#1f6feb", "#58a6ff", "#a5d6ff"],
         "lang_colors": {
-            "Python": "#4b8bbe",
-            "Go": "#29beb0",
-            "TypeScript": "#58a6ff",
+            "Python": "#3572A5",
+            "Go": "#00ADD8",
+            "TypeScript": "#3178c6",
             "Rust": "#dea584",
-            "C": "#8b949e",
-            "R": "#38bdf8",
+            "C": "#555555",
+            "R": "#198CE7",
             "JavaScript": "#f1e05a",
             "Other": "#6e7681",
         },
@@ -192,6 +192,7 @@ def fetch_commit_timestamps(
     full_name: str,
     user_id: str,
     since_iso: str,
+    until_iso: str,
 ) -> list[dt.datetime]:
     owner, name = full_name.split("/", 1)
     cursor: str | None = None
@@ -203,7 +204,7 @@ def fetch_commit_timestamps(
     defaultBranchRef {{
       target {{
         ... on Commit {{
-          history(first: 100, since: "{since_iso}", author: {{id: "{user_id}"}}{after_clause}) {{
+          history(first: 100, since: "{since_iso}", until: "{until_iso}", author: {{id: "{user_id}"}}{after_clause}) {{
             pageInfo {{ hasNextPage endCursor }}
             nodes {{ committedDate }}
           }}
@@ -351,6 +352,10 @@ def fetch_data(public_token: str, private_token: str | None = None) -> dict:
 
         lang_rows: list[dict] = []
         repo_totals: dict[str, dict] = {}
+        repo_lang_weights: dict[str, dict[str, float]] = {}
+        month_index_by_ym = {
+            (int(ms[:4]), int(ms[5:7])): i for i, (_, ms, _) in enumerate(windows)
+        }
 
         def record_repo(
             full_name: str,
@@ -383,17 +388,12 @@ def fetch_data(public_token: str, private_token: str | None = None) -> dict:
                     "commits": 0,
                     "prs": 0,
                 }
+            if lang_edges or full_name not in repo_lang_weights:
+                weights = core_lang_weights(lang_edges, primary)
+                if weights or full_name not in repo_lang_weights:
+                    repo_lang_weights[full_name] = weights
             repo_totals[full_name]["commits"] += commits
             repo_totals[full_name]["prs"] += prs
-            if commits > 0:
-                for lang, wt in core_lang_weights(lang_edges, primary).items():
-                    lang_rows.append(
-                        {
-                            "month": m_idx,
-                            "language": lang,
-                            "weighted_commits": commits * wt,
-                        }
-                    )
 
         for m_idx in range(len(windows)):
             m_obj = user_data[f"m{m_idx}"]
@@ -434,17 +434,32 @@ def fetch_data(public_token: str, private_token: str | None = None) -> dict:
                         m_idx=m_idx,
                     )
 
+        # Use default-branch history as the single commit source across all cards.
         all_timestamps: list[dt.datetime] = []
         for full_name, info in repo_totals.items():
             if info["commits"] <= 0:
                 continue
             repo_token = private_token if info["is_private"] else public_token
             try:
-                all_timestamps.extend(
-                    fetch_commit_timestamps(
-                        client, repo_token, full_name, user_id, since_iso
-                    )
+                repo_ts = fetch_commit_timestamps(
+                    client, repo_token, full_name, user_id, since_iso, until_iso
                 )
+                all_timestamps.extend(repo_ts)
+                info["commits"] = len(repo_ts)
+                weights = repo_lang_weights.get(full_name, {})
+                for ts in repo_ts:
+                    ts_utc = ts.astimezone(dt.UTC)
+                    m_idx = month_index_by_ym.get((ts_utc.year, ts_utc.month))
+                    if m_idx is None:
+                        continue
+                    for lang, wt in weights.items():
+                        lang_rows.append(
+                            {
+                                "month": m_idx,
+                                "language": lang,
+                                "weighted_commits": wt,
+                            }
+                        )
             except (httpx.HTTPError, RuntimeError, KeyError, TypeError) as exc:
                 print(f"Skipping timestamps for {full_name}: {exc}")
 
@@ -582,8 +597,8 @@ def svg_wrap(width: int, height: int, title: str, body: str, t: dict) -> str:
 
 def render_repo_treemap(data: dict, theme_name: str) -> str:
     t = THEMES[theme_name]
-    w, h = 820, 286
-    tx, ty, tw, th = 30, 68, 760, 166
+    w, h = 820, 236
+    tx, ty, tw, th = 24, 54, 772, 144
     meta = data["meta"]
     records = data["repos"].to_dicts()
     total = sum(r["commits"] for r in records) or 1
@@ -639,7 +654,7 @@ def render_repo_treemap(data: dict, theme_name: str) -> str:
             else ""
         )
         label_svg = ""
-        if rrw >= 120 and rrh >= 56:
+        if rrw >= 115 and rrh >= 52:
             max_chars = max(6, int((rrw - 22) / 7.3))
             shown = name if len(name) <= max_chars else name[: max_chars - 1] + "…"
             sub = (
@@ -649,11 +664,11 @@ def render_repo_treemap(data: dict, theme_name: str) -> str:
             )
             tag = f"{'OSS · ' if r['is_external'] else ''}{lang} · {share:.0f}%"
             label_svg = (
-                f'<text x="{rx + 11}" y="{ry + 23}" font-family="{FONT_MONO}" font-size="11.5" font-weight="600" fill="#ffffff">{html.escape(shown)}</text>'
-                f'<text x="{rx + 11}" y="{ry + 40}" font-family="{FONT_MONO}" font-size="10" fill="#ffffff" fill-opacity="0.88">{sub}</text>'
-                f'<text x="{rx + rrw - 10}" y="{ry + rrh - 9}" text-anchor="end" font-family="{FONT_MONO}" font-size="9.5" fill="#ffffff" fill-opacity="0.82">{html.escape(tag)}</text>'
+                f'<text x="{rx + 10}" y="{ry + 21}" font-family="{FONT_MONO}" font-size="11.5" font-weight="600" fill="#ffffff">{html.escape(shown)}</text>'
+                f'<text x="{rx + 10}" y="{ry + 36}" font-family="{FONT_MONO}" font-size="10" fill="#ffffff" fill-opacity="0.88">{sub}</text>'
+                f'<text x="{rx + rrw - 9}" y="{ry + rrh - 8}" text-anchor="end" font-family="{FONT_MONO}" font-size="9.5" fill="#ffffff" fill-opacity="0.82">{html.escape(tag)}</text>'
             )
-        elif rrw >= 62 and rrh >= 36:
+        elif rrw >= 62 and rrh >= 34:
             max_chars = max(4, int((rrw - 14) / 6.3))
             shown = name if len(name) <= max_chars else name[: max_chars - 1] + "…"
             sub_line = (
@@ -662,27 +677,27 @@ def render_repo_treemap(data: dict, theme_name: str) -> str:
                 else f"{r['commits']}c · {share:.0f}%"
             )
             label_svg = (
-                f'<text x="{rx + 7}" y="{ry + 17}" font-family="{FONT_MONO}" font-size="10" font-weight="600" fill="#ffffff">{html.escape(shown)}</text>'
-                f'<text x="{rx + 7}" y="{ry + 30}" font-family="{FONT_MONO}" font-size="9" fill="#ffffff" fill-opacity="0.86">{html.escape(sub_line)}</text>'
+                f'<text x="{rx + 7}" y="{ry + 16}" font-family="{FONT_MONO}" font-size="10" font-weight="600" fill="#ffffff">{html.escape(shown)}</text>'
+                f'<text x="{rx + 7}" y="{ry + 28}" font-family="{FONT_MONO}" font-size="9" fill="#ffffff" fill-opacity="0.86">{html.escape(sub_line)}</text>'
             )
-        elif rrw >= 36 and rrh >= 22:
-            label_svg = f'<text x="{rx + rrw / 2:.1f}" y="{ry + rrh / 2 + 3.5:.1f}" text-anchor="middle" font-family="{FONT_MONO}" font-size="8.5" font-weight="600" fill="#ffffff">{r["commits"]}c</text>'
+        elif rrw >= 36 and rrh >= 20:
+            label_svg = f'<text x="{rx + rrw / 2:.1f}" y="{ry + rrh / 2 + 3.2:.1f}" text-anchor="middle" font-family="{FONT_MONO}" font-size="8.5" font-weight="600" fill="#ffffff">{r["commits"]}c</text>'
         tiles.append(
-            f'<rect x="{rx:.1f}" y="{ry:.1f}" width="{rrw:.1f}" height="{rrh:.1f}" rx="5" fill="{color}" fill-opacity="{"0.88" if theme_name == "dark" else "0.93"}" {stroke_attr}/>'
+            f'<rect x="{rx:.1f}" y="{ry:.1f}" width="{rrw:.1f}" height="{rrh:.1f}" rx="5" fill="{color}" fill-opacity="{"0.90" if theme_name == "dark" else "0.93"}" {stroke_attr}/>'
             f"{label_svg}"
         )
 
-    lx = 30
+    lx = 24
     legend = []
     for lang in ["Python", "Go", "TypeScript", "Rust", "C", "R", "JavaScript", "Other"]:
         if lang not in used_langs:
             continue
         c = t["lang_colors"].get(lang, t["lang_colors"]["Other"])
         legend.append(
-            f'<rect x="{lx}" y="254" width="10" height="10" rx="2" fill="{c}"/>'
-            f'<text x="{lx + 15}" y="263" font-family="{FONT_SANS}" font-size="11.5" fill="{t["muted"]}">{lang}</text>'
+            f'<rect x="{lx}" y="211" width="9" height="9" rx="2" fill="{c}"/>'
+            f'<text x="{lx + 14}" y="219.5" font-family="{FONT_SANS}" font-size="11" fill="{t["muted"]}">{lang}</text>'
         )
-        lx += 34 + len(lang) * 6.9
+        lx += 30 + len(lang) * 6.7
 
     priv_note = (
         f"dashed = private ({meta['private_commits']} commits across {meta['private_repos']} repos)"
@@ -690,21 +705,21 @@ def render_repo_treemap(data: dict, theme_name: str) -> str:
         else "public repos only"
     )
     body = f"""
-  <text x="30" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="600" fill="{t["text"]}">Repository Effort Treemap</text>
-  <text x="30" y="51" font-family="{FONT_SANS}" font-size="12" fill="{t["muted"]}">Area proportional to commits ({meta["scope_label"]}, past 12 months), colored by primary language</text>
-  <text x="790" y="34" text-anchor="end" font-family="{FONT_MONO}" font-size="11" fill="{t["subtle"]}">{meta["repo_count"]} repos · {meta["total_commits"]} commits · {meta["total_prs"]} PRs</text>
+  <text x="24" y="27" font-family="{FONT_SANS}" font-size="14.5" font-weight="600" fill="{t["text"]}">Repository Effort Treemap</text>
+  <text x="24" y="42" font-family="{FONT_SANS}" font-size="11.5" fill="{t["muted"]}">Area proportional to commits ({meta["scope_label"]}, past 12 months), colored by primary language</text>
+  <text x="796" y="27" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">{meta["repo_count"]} repos · {meta["total_commits"]} commits · {meta["total_prs"]} PRs</text>
 
   {"".join(tiles)}
   {"".join(legend)}
-  <text x="790" y="263" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">{priv_note}</text>
+  <text x="796" y="219.5" text-anchor="end" font-family="{FONT_MONO}" font-size="10" fill="{t["subtle"]}">{priv_note}</text>
 """
     return svg_wrap(w, h, "Repository Effort Treemap", body, t)
 
 
 def render_lang_evolution(data: dict, theme_name: str) -> str:
     t = THEMES[theme_name]
-    w, h = 820, 280
-    px, py, pw, ph = 52, 68, 588, 150
+    w, h = 820, 216
+    px, py, pw, ph = 48, 55, 598, 108
     monthly = data["monthly"]
     month_labels = data["month_labels"]
     meta = data["meta"]
@@ -724,13 +739,16 @@ def render_lang_evolution(data: dict, theme_name: str) -> str:
         return (px + i / max(n - 1, 1) * pw, py + ph - (pct / 100.0) * ph)
 
     avg_shares = {lang: float(monthly[lang].mean()) for lang in langs}
+    active_end_langs = [
+        lang for lang in langs if stacks[lang][1][-1] - stacks[lang][0][-1] >= 1.0
+    ]
     raw_label_ys = [
         (lang, to_xy(n - 1, (stacks[lang][0][-1] + stacks[lang][1][-1]) / 2.0)[1])
-        for lang in langs
+        for lang in active_end_langs
     ]
 
-    min_gap = 20.0
-    lo, hi = py + 12.0, py + ph - 4.0
+    min_gap = 18.0
+    lo, hi = py + 11.0, py + ph - 3.0
     ys = [ly for _, ly in raw_label_ys]
     for i in range(len(ys)):
         ys[i] = min(ys[i], hi) if i == 0 else min(ys[i], ys[i - 1] - min_gap)
@@ -747,8 +765,10 @@ def render_lang_evolution(data: dict, theme_name: str) -> str:
         d = f"{smooth_path(top_pts)} {reverse_smooth_path(bot_pts)} Z"
         areas.append(f'<path d="{d}" fill="{color}" fill-opacity="0.90"/>')
         dividers.append(
-            f'<path d="{smooth_path(top_pts)}" fill="none" stroke="{t["bg"]}" stroke-width="1.3"/>'
+            f'<path d="{smooth_path(top_pts)}" fill="none" stroke="{t["bg"]}" stroke-width="1.2"/>'
         )
+        if lang not in adjusted:
+            continue
         end_share = top[-1] - bot[-1]
         _, true_y = to_xy(n - 1, (bot[-1] + top[-1]) / 2.0)
         ly = adjusted[lang]
@@ -757,24 +777,34 @@ def render_lang_evolution(data: dict, theme_name: str) -> str:
             leader = f'<line x1="{px + pw + 4}" y1="{true_y:.1f}" x2="{px + pw + 12}" y2="{ly - 3:.1f}" stroke="{color}" stroke-width="1" stroke-opacity="0.7"/>'
         end_labels.append(
             f"{leader}"
-            f'<rect x="{px + pw + 14}" y="{ly - 8:.1f}" width="8" height="8" rx="2" fill="{color}"/>'
+            f'<rect x="{px + pw + 14}" y="{ly - 7.5:.1f}" width="8" height="8" rx="2" fill="{color}"/>'
             f'<text x="{px + pw + 27}" y="{ly:.1f}" font-family="{FONT_SANS}" font-size="11.5" font-weight="600" fill="{t["text"]}">{lang}</text>'
-            f'<text x="790" y="{ly:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="11" fill="{t["muted"]}">{end_share:.1f}%</text>'
+            f'<text x="796" y="{ly:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["muted"]}">{end_share:.1f}%</text>'
         )
 
     y_ticks = [
-        f'<text x="{px - 10}" y="{py + ph - (pct / 100.0) * ph + 4:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">{pct}%</text>'
+        f'<text x="{px - 9}" y="{py + ph - (pct / 100.0) * ph + 3.5:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10" fill="{t["subtle"]}">{pct}%</text>'
         for pct in (0, 50, 100)
     ]
     x_ticks = [
-        f'<text x="{px + i / max(n - 1, 1) * pw:.1f}" y="{py + ph + 20}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">{m}</text>'
+        f'<text x="{px + i / max(n - 1, 1) * pw:.1f}" y="{py + ph + 15}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10" fill="{t["subtle"]}">{m}</text>'
         for i, m in enumerate(month_labels)
     ]
-    summary_parts = [f"{lang} {avg_shares[lang]:.0f}%" for lang in langs[:4]]
+    avg_sorted = sorted(langs, key=lambda l: avg_shares[l], reverse=True)
+    ax = 82.0
+    avg_legend = []
+    for lang in avg_sorted:
+        pct_str = f"{avg_shares[lang]:.0f}%"
+        c = t["lang_colors"].get(lang, t["lang_colors"]["Other"])
+        avg_legend.append(
+            f'<rect x="{ax:.1f}" y="197.5" width="8" height="8" rx="2" fill="{c}"/>'
+            f'<text x="{ax + 12:.1f}" y="205" font-family="{FONT_MONO}" font-size="10.5" fill="{t["muted"]}">{lang} {pct_str}</text>'
+        )
+        ax += 12 + (len(lang) + len(pct_str) + 1) * 6.5 + 14
     body = f"""
-  <text x="30" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="600" fill="{t["text"]}">Language Evolution</text>
-  <text x="30" y="51" font-family="{FONT_SANS}" font-size="12" fill="{t["muted"]}">Monthly share of commits weighted by repo languages ({meta["scope_label"]}, boilerplate excluded)</text>
-  <text x="790" y="34" text-anchor="end" font-family="{FONT_MONO}" font-size="11" fill="{t["subtle"]}">{meta["since"][:7]} – {meta["until"][:7]}</text>
+  <text x="24" y="27" font-family="{FONT_SANS}" font-size="14.5" font-weight="600" fill="{t["text"]}">Language Evolution</text>
+  <text x="24" y="42" font-family="{FONT_SANS}" font-size="11.5" fill="{t["muted"]}">Monthly share of commits weighted by repo languages ({meta["scope_label"]}, boilerplate excluded)</text>
+  <text x="796" y="27" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">{meta["since"][:7]} – {meta["until"][:7]}</text>
 
   <defs>
     <clipPath id="lang-area-clip-{theme_name}">
@@ -792,18 +822,19 @@ def render_lang_evolution(data: dict, theme_name: str) -> str:
   {"".join(x_ticks)}
   {"".join(end_labels)}
 
-  <line x1="30" y1="248" x2="790" y2="248" stroke="{t["border_subtle"]}" stroke-width="1"/>
-  <text x="30" y="266" font-family="{FONT_MONO}" font-size="11" fill="{t["muted"]}">12m avg: {"  ·  ".join(summary_parts)}</text>
-  <text x="790" y="266" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">right edge = {month_labels[-1]}</text>
+  <line x1="24" y1="189" x2="796" y2="189" stroke="{t["border_subtle"]}" stroke-width="1"/>
+  <text x="24" y="205" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">12m avg:</text>
+  {"".join(avg_legend)}
+  <text x="796" y="205" text-anchor="end" font-family="{FONT_MONO}" font-size="10" fill="{t["subtle"]}">right edge = {month_labels[-1]}</text>
 """
     return svg_wrap(w, h, "Language Evolution Chart", body, t)
 
 
 def render_coding_rhythm(data: dict, theme_name: str) -> str:
     t = THEMES[theme_name]
-    w, h = 820, 318
-    gx, gy = 70, 108
-    cell_w, cell_h, gap = 22.5, 18.5, 4.0
+    w, h = 820, 254
+    gx, gy = 64, 84
+    cell_w, cell_h, gap = 23.0, 14.5, 3.2
     days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     palette = t["heat"]
     hourly = data["hourly"]
@@ -827,22 +858,22 @@ def render_coding_rhythm(data: dict, theme_name: str) -> str:
     peak_hr = h_vals.index(max_h)
     peak_day = d_vals.index(max_d)
 
-    mh_h, mh_base = 34.0, gy - 8.0
+    mh_h, mh_base = 24.0, gy - 6.0
     top_bars = [
-        f'<rect x="{gx + hr * (cell_w + gap):.1f}" y="{mh_base - (tot / max_h) * mh_h:.1f}" width="{cell_w:.1f}" height="{(tot / max_h) * mh_h:.1f}" rx="2.5" fill="{t["accent"] if hr == peak_hr else t["bar_muted"]}"/>'
+        f'<rect x="{gx + hr * (cell_w + gap):.1f}" y="{mh_base - (tot / max_h) * mh_h:.1f}" width="{cell_w:.1f}" height="{max((tot / max_h) * mh_h, 0.8):.1f}" rx="2" fill="{t["accent"] if hr == peak_hr else t["bar_muted"]}"/>'
         for hr, tot in enumerate(h_vals)
         if tot > 0
     ]
 
-    md_x, md_w = gx + 24 * (cell_w + gap) + 6.0, 48.0
+    md_x, md_w = gx + 24 * (cell_w + gap) + 8.0, 62.0
     right_bars = []
     for dy, tot in enumerate(d_vals):
         bw = (tot / max_d) * md_w
         by = gy + dy * (cell_h + gap)
         fill = t["accent"] if dy == peak_day else t["bar_muted"]
         right_bars.append(
-            f'<rect x="{md_x:.1f}" y="{by + 2:.1f}" width="{max(bw, 2):.1f}" height="{cell_h - 4:.1f}" rx="2.5" fill="{fill}"/>'
-            f'<text x="{md_x + bw + 5:.1f}" y="{by + 13:.1f}" font-family="{FONT_MONO}" font-size="9.5" fill="{t["accent"] if dy == peak_day else t["subtle"]}">{tot}</text>'
+            f'<rect x="{md_x:.1f}" y="{by + 1.5:.1f}" width="{max(bw, 2):.1f}" height="{cell_h - 3:.1f}" rx="2" fill="{fill}"/>'
+            f'<text x="{md_x + bw + 5:.1f}" y="{by + 10.5:.1f}" font-family="{FONT_MONO}" font-size="9.5" fill="{t["accent"] if dy == peak_day else t["subtle"]}">{tot}</text>'
         )
 
     cells = []
@@ -858,34 +889,34 @@ def render_coding_rhythm(data: dict, theme_name: str) -> str:
         x = gx + row["hour"] * (cell_w + gap)
         y = gy + row["weekday"] * (cell_h + gap)
         cells.append(
-            f'<rect x="{x:.1f}" y="{y:.1f}" width="{cell_w:.1f}" height="{cell_h:.1f}" rx="3.5" fill="{palette[idx]}"/>'
+            f'<rect x="{x:.1f}" y="{y:.1f}" width="{cell_w:.1f}" height="{cell_h:.1f}" rx="3" fill="{palette[idx]}"/>'
         )
 
     day_labels = [
-        f'<text x="{gx - 10}" y="{gy + i * (cell_h + gap) + 13:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["accent"] if i == peak_day else t["subtle"]}" font-weight="{"600" if i == peak_day else "400"}">{d}</text>'
+        f'<text x="{gx - 9}" y="{gy + i * (cell_h + gap) + 10.5:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10" fill="{t["accent"] if i == peak_day else t["subtle"]}" font-weight="{"600" if i == peak_day else "400"}">{d}</text>'
         for i, d in enumerate(days)
     ]
     hour_labels = [
-        f'<text x="{gx + hr * (cell_w + gap) + cell_w / 2.0:.1f}" y="{gy + 7 * (cell_h + gap) + 14:.1f}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10" fill="{t["subtle"]}">{hr:02d}</text>'
+        f'<text x="{gx + hr * (cell_w + gap) + cell_w / 2.0:.1f}" y="{gy + 7 * (cell_h + gap) + 11:.1f}" text-anchor="middle" font-family="{FONT_MONO}" font-size="9.5" fill="{t["subtle"]}">{hr:02d}</text>'
         for hr in [0, 3, 6, 9, 12, 15, 18, 21]
     ]
 
-    leg_x, leg_y = gx, 294
+    leg_x, leg_y = gx, 232
     leg = [
-        f'<text x="{leg_x}" y="{leg_y + 9}" font-family="{FONT_SANS}" font-size="10.5" fill="{t["subtle"]}">Less</text>'
+        f'<text x="{leg_x}" y="{leg_y + 8.5}" font-family="{FONT_SANS}" font-size="10" fill="{t["subtle"]}">Less</text>'
     ]
     for i, c in enumerate(palette):
         leg.append(
-            f'<rect x="{leg_x + 28 + i * 14}" y="{leg_y}" width="10" height="10" rx="2" fill="{c}"/>'
+            f'<rect x="{leg_x + 26 + i * 13}" y="{leg_y}" width="9" height="9" rx="2" fill="{c}"/>'
         )
     leg.append(
-        f'<text x="{leg_x + 28 + len(palette) * 14 + 4}" y="{leg_y + 9}" font-family="{FONT_SANS}" font-size="10.5" fill="{t["subtle"]}">More</text>'
+        f'<text x="{leg_x + 26 + len(palette) * 13 + 4}" y="{leg_y + 8.5}" font-family="{FONT_SANS}" font-size="10" fill="{t["subtle"]}">More</text>'
     )
 
     body = f"""
-  <text x="30" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="600" fill="{t["text"]}">Commit Rhythm</text>
-  <text x="30" y="51" font-family="{FONT_SANS}" font-size="12" fill="{t["muted"]}">{meta["timestamped_commits"]} commits across weekday x hour (local time)</text>
-  <text x="790" y="34" text-anchor="end" font-family="{FONT_MONO}" font-size="11" fill="{t["accent"]}">peak: {days[peak_day]} / {peak_hr:02d}:00</text>
+  <text x="24" y="27" font-family="{FONT_SANS}" font-size="14.5" font-weight="600" fill="{t["text"]}">Commit Rhythm</text>
+  <text x="24" y="42" font-family="{FONT_SANS}" font-size="11.5" fill="{t["muted"]}">{meta["timestamped_commits"]} commits across weekday x hour (local time)</text>
+  <text x="796" y="27" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["accent"]}">peak: {days[peak_day]} / {peak_hr:02d}:00</text>
 
   {"".join(top_bars)}
   {"".join(right_bars)}
@@ -893,7 +924,7 @@ def render_coding_rhythm(data: dict, theme_name: str) -> str:
   {"".join(cells)}
   {"".join(hour_labels)}
   {"".join(leg)}
-  <text x="790" y="{leg_y + 9}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">{meta["scope_label"]} · {meta["tz_label"]}</text>
+  <text x="796" y="{leg_y + 8.5}" text-anchor="end" font-family="{FONT_MONO}" font-size="10" fill="{t["subtle"]}">{meta["scope_label"]} · {meta["tz_label"]}</text>
 """
     return svg_wrap(w, h, "Commit Rhythm Heatmap", body, t)
 
