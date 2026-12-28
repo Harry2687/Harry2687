@@ -13,11 +13,13 @@ unless SHOW_PRIVATE_NAMES=1 is set.
 
 from __future__ import annotations
 
+import base64
 import calendar
 import datetime as dt
 import html
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -66,6 +68,7 @@ EXCLUDE_LANGS = {
     "Dockerfile",
     "Shell",
     "TeX",
+    "Typst",
     "Nix",
     "Astro",
     "PLpgSQL",
@@ -74,6 +77,63 @@ EXCLUDE_LANGS = {
     "YAML",
     "TOML",
 }
+
+EXT_LANG_MAP = {
+    ".py": "Python",
+    ".pyi": "Python",
+    ".pyw": "Python",
+    ".ipynb": "Jupyter Notebook",
+    ".ts": "TypeScript",
+    ".tsx": "TypeScript",
+    ".mts": "TypeScript",
+    ".cts": "TypeScript",
+    ".js": "JavaScript",
+    ".jsx": "JavaScript",
+    ".mjs": "JavaScript",
+    ".cjs": "JavaScript",
+    ".go": "Go",
+    ".rs": "Rust",
+    ".c": "C",
+    ".h": "C",
+    ".cc": "C++",
+    ".cpp": "C++",
+    ".cxx": "C++",
+    ".hh": "C++",
+    ".hpp": "C++",
+    ".hxx": "C++",
+    ".r": "R",
+    ".java": "Java",
+    ".kt": "Kotlin",
+    ".kts": "Kotlin",
+    ".swift": "Swift",
+    ".rb": "Ruby",
+    ".php": "PHP",
+    ".cs": "C#",
+    ".lua": "Lua",
+    ".zig": "Zig",
+    ".sql": "SQL",
+    ".vue": "Vue",
+    ".svelte": "Svelte",
+    ".dart": "Dart",
+    ".ex": "Elixir",
+    ".exs": "Elixir",
+    ".hs": "Haskell",
+    ".scala": "Scala",
+    ".jl": "Julia",
+    ".pl": "Perl",
+    ".pm": "Perl",
+}
+
+
+def detect_lang(path: str, repo_langs: set[str]) -> str | None:
+    ext = Path(path).suffix.lower()
+    lang = EXT_LANG_MAP.get(ext)
+    if ext == ".h" and "C++" in repo_langs and "C" not in repo_langs:
+        lang = "C++"
+    if lang and lang not in EXCLUDE_LANGS:
+        return lang
+    return None
+
 
 FONT_SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif"
 FONT_MONO = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace"
@@ -186,17 +246,17 @@ def core_lang_weights(edges: list[dict], primary: str | None) -> dict[str, float
     return {name: sz / total for name, sz in filtered}
 
 
-def fetch_commit_timestamps(
+def fetch_commit_history(
     client: httpx.Client,
     token: str,
     full_name: str,
     user_id: str,
     since_iso: str,
     until_iso: str,
-) -> list[dt.datetime]:
+) -> list[tuple[str, dt.datetime]]:
     owner, name = full_name.split("/", 1)
     cursor: str | None = None
-    out: list[dt.datetime] = []
+    out: list[tuple[str, dt.datetime]] = []
     while True:
         after_clause = f', after: "{cursor}"' if cursor else ""
         q = f"""query {{
@@ -206,7 +266,7 @@ def fetch_commit_timestamps(
         ... on Commit {{
           history(first: 100, since: "{since_iso}", until: "{until_iso}", author: {{id: "{user_id}"}}{after_clause}) {{
             pageInfo {{ hasNextPage endCursor }}
-            nodes {{ committedDate }}
+            nodes {{ oid committedDate }}
           }}
         }}
       }}
@@ -221,11 +281,116 @@ def fetch_commit_timestamps(
         if not hist:
             break
         for node in hist["nodes"]:
-            out.append(dt.datetime.fromisoformat(node["committedDate"]))
+            out.append((node["oid"], dt.datetime.fromisoformat(node["committedDate"])))
         if not hist["pageInfo"]["hasNextPage"]:
             break
         cursor = hist["pageInfo"]["endCursor"]
     return out
+
+
+def fetch_commit_lang_weights(
+    full_name: str,
+    shas: list[str],
+    is_private: bool,
+    token: str | None,
+    repo_langs: set[str],
+) -> dict[str, dict[str, float]] | None:
+    """Compute per-commit language weights from changed files via a blobless clone."""
+    if not shas:
+        return {}
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    # Send auth only for private repos; Actions GITHUB_TOKEN rejects other public repos.
+    if is_private and token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic}"
+
+    url = f"https://github.com/{full_name}.git"
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo.git"
+            clone = subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "--bare",
+                    "--filter=blob:none",
+                    "--no-tags",
+                    "--single-branch",
+                    url,
+                    str(repo_dir),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            if clone.returncode != 0:
+                err = (
+                    clone.stderr.strip().splitlines()[-1]
+                    if clone.stderr.strip()
+                    else "unknown error"
+                )
+                print(f"Falling back to repo weights for {full_name}: {err}")
+                return None
+
+            log = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_dir),
+                    "-c",
+                    "core.quotepath=false",
+                    "log",
+                    "--no-walk",
+                    "--no-merges",
+                    "--stdin",
+                    "--root",
+                    "--name-only",
+                    "--diff-filter=ACMR",
+                    "--format=COMMIT:%H",
+                ],
+                input="\n".join(shas) + "\n",
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            if log.returncode != 0:
+                err = (
+                    log.stderr.strip().splitlines()[-1]
+                    if log.stderr.strip()
+                    else "unknown error"
+                )
+                print(f"Falling back to repo weights for {full_name}: {err}")
+                return None
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"Falling back to repo weights for {full_name}: {exc}")
+        return None
+
+    counts_by_sha: dict[str, dict[str, float]] = {}
+    cur_sha: str | None = None
+    for line in log.stdout.splitlines():
+        if line.startswith("COMMIT:"):
+            cur_sha = line[7:].strip()
+            counts_by_sha[cur_sha] = {}
+        elif line and cur_sha is not None:
+            lang = detect_lang(line, repo_langs)
+            if lang:
+                counts_by_sha[cur_sha][lang] = (
+                    counts_by_sha[cur_sha].get(lang, 0.0) + 1.0
+                )
+
+    weights_by_sha: dict[str, dict[str, float]] = {}
+    for sha, counts in counts_by_sha.items():
+        total = sum(counts.values())
+        if total > 0:
+            weights_by_sha[sha] = {lang: c / total for lang, c in counts.items()}
+    return weights_by_sha
 
 
 def fetch_private_repos(
@@ -353,6 +518,7 @@ def fetch_data(public_token: str, private_token: str | None = None) -> dict:
         lang_rows: list[dict] = []
         repo_totals: dict[str, dict] = {}
         repo_lang_weights: dict[str, dict[str, float]] = {}
+        repo_all_langs: dict[str, set[str]] = {}
         month_index_by_ym = {
             (int(ms[:4]), int(ms[5:7])): i for i, (_, ms, _) in enumerate(windows)
         }
@@ -392,6 +558,10 @@ def fetch_data(public_token: str, private_token: str | None = None) -> dict:
                 weights = core_lang_weights(lang_edges, primary)
                 if weights or full_name not in repo_lang_weights:
                     repo_lang_weights[full_name] = weights
+            if lang_edges:
+                repo_all_langs.setdefault(full_name, set()).update(
+                    e["node"]["name"] for e in lang_edges if e["size"] > 0
+                )
             repo_totals[full_name]["commits"] += commits
             repo_totals[full_name]["prs"] += prs
 
@@ -436,22 +606,38 @@ def fetch_data(public_token: str, private_token: str | None = None) -> dict:
 
         # Use default-branch history as the single commit source across all cards.
         all_timestamps: list[dt.datetime] = []
+        fallback_repos = 0
         for full_name, info in repo_totals.items():
             if info["commits"] <= 0:
                 continue
             repo_token = private_token if info["is_private"] else public_token
             try:
-                repo_ts = fetch_commit_timestamps(
+                repo_commits = fetch_commit_history(
                     client, repo_token, full_name, user_id, since_iso, until_iso
                 )
-                all_timestamps.extend(repo_ts)
-                info["commits"] = len(repo_ts)
-                weights = repo_lang_weights.get(full_name, {})
-                for ts in repo_ts:
+                all_timestamps.extend(ts for _, ts in repo_commits)
+                info["commits"] = len(repo_commits)
+                shas = [sha for sha, _ in repo_commits]
+                commit_weights = fetch_commit_lang_weights(
+                    full_name,
+                    shas,
+                    info["is_private"],
+                    private_token if info["is_private"] else None,
+                    repo_all_langs.get(full_name, set()),
+                )
+                if commit_weights is None:
+                    fallback_repos += 1
+                    repo_wt = repo_lang_weights.get(full_name, {})
+                for sha, ts in repo_commits:
                     ts_utc = ts.astimezone(dt.UTC)
                     m_idx = month_index_by_ym.get((ts_utc.year, ts_utc.month))
                     if m_idx is None:
                         continue
+                    weights = (
+                        repo_wt
+                        if commit_weights is None
+                        else commit_weights.get(sha, {})
+                    )
                     for lang, wt in weights.items():
                         lang_rows.append(
                             {
@@ -461,16 +647,21 @@ def fetch_data(public_token: str, private_token: str | None = None) -> dict:
                             }
                         )
             except (httpx.HTTPError, RuntimeError, KeyError, TypeError) as exc:
-                print(f"Skipping timestamps for {full_name}: {exc}")
+                print(f"Skipping history for {full_name}: {exc}")
 
     lang_df = pl.DataFrame(lang_rows)
-    top_langs = (
+    lang_totals_df = (
         lang_df.group_by("language")
         .agg(pl.col("weighted_commits").sum().alias("total"))
         .sort("total", descending=True)
-        .head(5)["language"]
-        .to_list()
+        .head(5)
     )
+    top_langs = lang_totals_df["language"].to_list()
+    top_total = float(lang_totals_df["total"].sum()) or 1.0
+    avg_shares = {
+        row["language"]: float(row["total"]) / top_total * 100.0
+        for row in lang_totals_df.iter_rows(named=True)
+    }
 
     grid = pl.DataFrame(
         [
@@ -487,10 +678,17 @@ def fetch_data(public_token: str, private_token: str | None = None) -> dict:
     monthly = (
         grid.join(monthly_agg, on=["month", "language"], how="left")
         .with_columns(pl.col("wc").fill_null(0.0))
+        .sort(["language", "month"])
+        .with_columns(
+            pl.col("wc")
+            .rolling_sum(window_size=3, min_samples=1)
+            .over("language")
+            .alias("wc_roll")
+        )
         .with_columns(
             (
-                pl.col("wc")
-                / pl.col("wc").sum().over("month").clip(lower_bound=1e-9)
+                pl.col("wc_roll")
+                / pl.col("wc_roll").sum().over("month").clip(lower_bound=1e-9)
                 * 100.0
             ).alias("pct")
         )
@@ -547,7 +745,9 @@ def fetch_data(public_token: str, private_token: str | None = None) -> dict:
         "private_repos": private_repos,
         "repo_count": int(repos.height),
         "timestamped_commits": len(local_ts),
+        "fallback_repos": fallback_repos,
         "top_langs": top_langs,
+        "avg_shares": avg_shares,
         "since": since_iso[:10],
         "until": until_iso[:10],
         "scope_label": "public + private" if private_commits > 0 else "public repos",
@@ -738,7 +938,9 @@ def render_lang_evolution(data: dict, theme_name: str) -> str:
     def to_xy(i: int, pct: float) -> tuple[float, float]:
         return (px + i / max(n - 1, 1) * pw, py + ph - (pct / 100.0) * ph)
 
-    avg_shares = {lang: float(monthly[lang].mean()) for lang in langs}
+    avg_shares = meta.get("avg_shares") or {
+        lang: float(monthly[lang].mean()) for lang in langs
+    }
     active_end_langs = [
         lang for lang in langs if stacks[lang][1][-1] - stacks[lang][0][-1] >= 1.0
     ]
@@ -756,17 +958,49 @@ def render_lang_evolution(data: dict, theme_name: str) -> str:
         ys[i] = max(ys[i], lo) if i == len(ys) - 1 else max(ys[i], ys[i + 1] + min_gap)
     adjusted = {lang: y for (lang, _), y in zip(raw_label_ys, ys)}
 
+    runs: list[list[int]] = []
+    for i in range(n):
+        if cum[i] > 0.5:
+            if runs and runs[-1][-1] == i - 1:
+                runs[-1].append(i)
+            else:
+                runs.append([i])
+
+    step = pw / max(n - 1, 1)
+    gap_bands = [
+        f'<rect x="{px + i * step - step * 0.5:.1f}" y="{py}" width="{step:.1f}" height="{ph}" fill="{t["surface"]}"/>'
+        for i in range(n)
+        if cum[i] <= 0.5
+    ]
+
     areas, dividers, end_labels = [], [], []
     for lang in langs:
         bot, top = stacks[lang]
         color = t["lang_colors"].get(lang, t["lang_colors"]["Other"])
-        top_pts = [to_xy(i, v) for i, v in enumerate(top)]
-        bot_pts = [to_xy(i, v) for i, v in enumerate(bot)]
-        d = f"{smooth_path(top_pts)} {reverse_smooth_path(bot_pts)} Z"
-        areas.append(f'<path d="{d}" fill="{color}" fill-opacity="0.90"/>')
-        dividers.append(
-            f'<path d="{smooth_path(top_pts)}" fill="none" stroke="{t["bg"]}" stroke-width="1.2"/>'
-        )
+        for run in runs:
+            if len(run) == 1:
+                i = run[0]
+                cx, y_top = to_xy(i, top[i])
+                _, y_bot = to_xy(i, bot[i])
+                bw = min(step * 0.5, 16.0)
+                if y_bot - y_top > 0:
+                    areas.append(
+                        f'<rect x="{cx - bw / 2:.2f}" y="{y_top:.2f}" width="{bw:.2f}" height="{y_bot - y_top:.2f}" fill="{color}" fill-opacity="0.90"/>'
+                    )
+                continue
+            top_pts = [to_xy(i, top[i]) for i in run]
+            bot_pts = [to_xy(i, bot[i]) for i in run]
+            if run[0] > 0 and cum[run[0] - 1] <= 0.5:
+                top_pts.insert(0, (top_pts[0][0] - step * 0.5, top_pts[0][1]))
+                bot_pts.insert(0, (bot_pts[0][0] - step * 0.5, bot_pts[0][1]))
+            if run[-1] < n - 1 and cum[run[-1] + 1] <= 0.5:
+                top_pts.append((top_pts[-1][0] + step * 0.5, top_pts[-1][1]))
+                bot_pts.append((bot_pts[-1][0] + step * 0.5, bot_pts[-1][1]))
+            d = f"{smooth_path(top_pts)} {reverse_smooth_path(bot_pts)} Z"
+            areas.append(f'<path d="{d}" fill="{color}" fill-opacity="0.90"/>')
+            dividers.append(
+                f'<path d="{smooth_path(top_pts)}" fill="none" stroke="{t["bg"]}" stroke-width="1.2"/>'
+            )
         if lang not in adjusted:
             continue
         end_share = top[-1] - bot[-1]
@@ -791,7 +1025,7 @@ def render_lang_evolution(data: dict, theme_name: str) -> str:
         for i, m in enumerate(month_labels)
     ]
     avg_sorted = sorted(langs, key=lambda l: avg_shares[l], reverse=True)
-    ax = 82.0
+    ax = 96.0
     avg_legend = []
     for lang in avg_sorted:
         pct_str = f"{avg_shares[lang]:.0f}%"
@@ -803,7 +1037,7 @@ def render_lang_evolution(data: dict, theme_name: str) -> str:
         ax += 12 + (len(lang) + len(pct_str) + 1) * 6.5 + 14
     body = f"""
   <text x="24" y="27" font-family="{FONT_SANS}" font-size="14.5" font-weight="600" fill="{t["text"]}">Language Evolution</text>
-  <text x="24" y="42" font-family="{FONT_SANS}" font-size="11.5" fill="{t["muted"]}">Monthly share of commits weighted by repo languages ({meta["scope_label"]}, boilerplate excluded)</text>
+  <text x="24" y="42" font-family="{FONT_SANS}" font-size="11.5" fill="{t["muted"]}">3-month rolling share of commits by changed files ({meta["scope_label"]}, boilerplate excluded)</text>
   <text x="796" y="27" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">{meta["since"][:7]} – {meta["until"][:7]}</text>
 
   <defs>
@@ -813,6 +1047,7 @@ def render_lang_evolution(data: dict, theme_name: str) -> str:
   </defs>
 
   <g clip-path="url(#lang-area-clip-{theme_name})">
+    {"".join(gap_bands)}
     {"".join(areas)}
     {"".join(dividers)}
   </g>
@@ -823,7 +1058,7 @@ def render_lang_evolution(data: dict, theme_name: str) -> str:
   {"".join(end_labels)}
 
   <line x1="24" y1="189" x2="796" y2="189" stroke="{t["border_subtle"]}" stroke-width="1"/>
-  <text x="24" y="205" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">12m avg:</text>
+  <text x="24" y="205" font-family="{FONT_MONO}" font-size="10.5" fill="{t["subtle"]}">12m share:</text>
   {"".join(avg_legend)}
   <text x="796" y="205" text-anchor="end" font-family="{FONT_MONO}" font-size="10" fill="{t["subtle"]}">right edge = {month_labels[-1]}</text>
 """
